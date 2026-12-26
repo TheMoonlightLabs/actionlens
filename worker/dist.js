@@ -40,7 +40,10 @@ function unquote(val) {
   return s;
 }
 
-function parseScalar(raw) {
+function parseScalar(raw, depth = 0) {
+  if (depth > MAX_NESTING_DEPTH) {
+    throw new Error(`Maximum YAML nesting depth (${MAX_NESTING_DEPTH}) exceeded.`);
+  }
   const s = raw.trim();
   if (s === '' || s === 'null' || s === '~') return null;
   if (s === 'true') return true;
@@ -50,7 +53,7 @@ function parseScalar(raw) {
   if (s.startsWith('[') && s.endsWith(']')) {
     const inner = s.slice(1, -1).trim();
     if (!inner) return [];
-    return splitInline(inner).map((item) => parseScalar(item));
+    return splitInline(inner).map((item) => parseScalar(item, depth + 1));
   }
   if (s.startsWith('{') && s.endsWith('}')) {
     const inner = s.slice(1, -1).trim();
@@ -60,7 +63,8 @@ function parseScalar(raw) {
       const idx = part.indexOf(':');
       if (idx > 0) {
         const k = unquote(part.slice(0, idx));
-        const v = parseScalar(part.slice(idx + 1));
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const v = parseScalar(part.slice(idx + 1), depth + 1);
         obj[k] = v;
       }
     }
@@ -221,8 +225,8 @@ function parseWorkflowYaml(input) {
               obj[k] = readBlockScalar(ind + 1, vRaw);
             } else if (vRaw === '') {
               obj[k] = parseBlock(ind + 2, depth + 1, keyPath);
-            } else {
-              obj[k] = parseScalar(vRaw);
+            } else if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+              obj[k] = parseScalar(vRaw, depth + 1);
             }
             // Parse any sibling keys indented under this sequence item
             skipEmpty();
@@ -234,7 +238,7 @@ function parseWorkflowYaml(input) {
             }
             arr.push(obj);
           } else {
-            arr.push(parseScalar(rest));
+            arr.push(parseScalar(rest, depth + 1));
           }
         }
       }
@@ -273,8 +277,8 @@ function parseWorkflowYaml(input) {
         } else {
           obj[k] = null;
         }
-      } else {
-        obj[k] = parseScalar(vRaw);
+      } else if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+        obj[k] = parseScalar(vRaw, depth + 1);
       }
     }
     return obj;
@@ -640,7 +644,8 @@ function runRules(doc, lines, lineMap) {
             const refVal = String(withObj.ref || '');
             if (
               refVal.includes('github.event.pull_request.head') ||
-              refVal.includes('github.head_ref')
+              refVal.includes('github.head_ref') ||
+              /refs\/pull\/[^/\n]+\/(?:head|merge)/i.test(refVal)
             ) {
               add('AL003', {
                 message: `\`pull_request_target\` workflow checks out untrusted PR head (\`${refVal}\`) in \`${stepLabel}\`.`,
@@ -659,9 +664,15 @@ function runRules(doc, lines, lineMap) {
         const runText = step.run;
         const runLine = getLine(lineMap, `${stepPath}.run`, stepLine);
 
-        // AL002: Untrusted ${{ ... }} expression interpolation
-        const exprMatches = runText.match(/\$\{\{[^}]{1,200}\}\}/g) || [];
-        for (const expr of exprMatches) {
+        // AL002: Untrusted ${{ ... }} expression interpolation (linear scan, handles >200-char & format())
+        let scanPos = 0;
+        while (scanPos < runText.length) {
+          const open = runText.indexOf('${{', scanPos);
+          if (open === -1) break;
+          const close = runText.indexOf('}}', open + 3);
+          if (close === -1) break;
+          const expr = runText.slice(open, close + 2);
+          scanPos = close + 2;
           const hit = UNTRUSTED_EXPRESSIONS.find((u) => expr.includes(u));
           if (hit) {
             add('AL002', {
@@ -669,7 +680,7 @@ function runRules(doc, lines, lineMap) {
               line: runLine,
               job: jobId,
               step: stepLabel,
-              fix: `Pass \`${expr}\` via step \`env:\` and reference it as a double-quoted shell variable.`,
+              fix: `Pass \`${expr.slice(0, 80)}\` via step \`env:\` and reference it as a double-quoted shell variable.`,
             });
             break;
           }
@@ -954,9 +965,13 @@ async function handleGithubAudit(url) {
 
   let listRes;
   try {
-    listRes = await fetch(listUrl, { headers });
-  } catch {
-    return jsonResponse({ ok: false, error: 'Upstream GitHub API request failed.' }, 502);
+    listRes = await fetch(listUrl, { headers, signal: AbortSignal.timeout(8000) });
+  } catch (err) {
+    const isTimeout = err && err.name === 'TimeoutError';
+    return jsonResponse(
+      { ok: false, error: isTimeout ? 'Upstream GitHub API timed out.' : 'Upstream GitHub API request failed.' },
+      isTimeout ? 504 : 502,
+    );
   }
 
   if (listRes.status === 404) {
@@ -986,7 +1001,15 @@ async function handleGithubAudit(url) {
     if (typeof file.download_url !== 'string' || !file.download_url.startsWith('https://raw.githubusercontent.com/')) {
       continue;
     }
-    const rawRes = await fetch(file.download_url, { headers: { 'User-Agent': headers['User-Agent'] } });
+    let rawRes;
+    try {
+      rawRes = await fetch(file.download_url, {
+        headers: { 'User-Agent': headers['User-Agent'] },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch {
+      continue;
+    }
     if (!rawRes.ok) continue;
     const text = await rawRes.text();
     workflows.push(auditWorkflow(text, `.github/workflows/${file.name}`));
