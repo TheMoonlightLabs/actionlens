@@ -36,7 +36,10 @@ function unquote(val) {
   return s;
 }
 
-function parseScalar(raw) {
+function parseScalar(raw, depth = 0) {
+  if (depth > MAX_NESTING_DEPTH) {
+    throw new Error(`Maximum YAML nesting depth (${MAX_NESTING_DEPTH}) exceeded.`);
+  }
   const s = raw.trim();
   if (s === '' || s === 'null' || s === '~') return null;
   if (s === 'true') return true;
@@ -46,7 +49,7 @@ function parseScalar(raw) {
   if (s.startsWith('[') && s.endsWith(']')) {
     const inner = s.slice(1, -1).trim();
     if (!inner) return [];
-    return splitInline(inner).map((item) => parseScalar(item));
+    return splitInline(inner).map((item) => parseScalar(item, depth + 1));
   }
   if (s.startsWith('{') && s.endsWith('}')) {
     const inner = s.slice(1, -1).trim();
@@ -56,7 +59,8 @@ function parseScalar(raw) {
       const idx = part.indexOf(':');
       if (idx > 0) {
         const k = unquote(part.slice(0, idx));
-        const v = parseScalar(part.slice(idx + 1));
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const v = parseScalar(part.slice(idx + 1), depth + 1);
         obj[k] = v;
       }
     }
@@ -217,8 +221,8 @@ export function parseWorkflowYaml(input) {
               obj[k] = readBlockScalar(ind + 1, vRaw);
             } else if (vRaw === '') {
               obj[k] = parseBlock(ind + 2, depth + 1, keyPath);
-            } else {
-              obj[k] = parseScalar(vRaw);
+            } else if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+              obj[k] = parseScalar(vRaw, depth + 1);
             }
             // Parse any sibling keys indented under this sequence item
             skipEmpty();
@@ -230,7 +234,7 @@ export function parseWorkflowYaml(input) {
             }
             arr.push(obj);
           } else {
-            arr.push(parseScalar(rest));
+            arr.push(parseScalar(rest, depth + 1));
           }
         }
       }
@@ -269,8 +273,8 @@ export function parseWorkflowYaml(input) {
         } else {
           obj[k] = null;
         }
-      } else {
-        obj[k] = parseScalar(vRaw);
+      } else if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+        obj[k] = parseScalar(vRaw, depth + 1);
       }
     }
     return obj;
