@@ -148,3 +148,24 @@ test('CLI runs end-to-end with json, sarif, and --fail-on exit code', () => {
   assert.equal(exitCode, 1);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('red-team regressions (Issue #2): inline depth limit, long AL002 expr, refs/pull AL003', () => {
+  // 1. Deep inline array nesting must fail cleanly instead of stack overflow
+  const deepInline = `name: deep\non: push\njobs:\n  a:\n    runs-on: ${'['.repeat(60)}1${']'.repeat(60)}\n`;
+  const deepRes = auditWorkflow(deepInline, 'deep.yml');
+  assert.equal(deepRes.ok, false);
+  assert.match(deepRes.error, /nesting depth/i);
+
+  // 2. Long >200-char expression & format() must still trigger AL002
+  const pad = ' '.repeat(220);
+  const longExprYml = `name: long\non: pull_request\npermissions: {}\njobs:\n  t:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n      - run: echo "\${{${pad}format('{0}', github.event.issue.title) }}"\n`;
+  const longRes = auditWorkflow(longExprYml, 'long.yml');
+  assert.equal(longRes.ok, true);
+  assert.ok(longRes.findings.some((f) => f.ruleId === 'AL002'), 'Expected AL002 on >200-char format() expr');
+
+  // 3. refs/pull/.../merge on pull_request_target must trigger AL003
+  const prMergeYml = `name: prt\non: pull_request_target\npermissions: {}\njobs:\n  t:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          ref: refs/pull/\${{ github.event.pull_request.number }}/merge\n`;
+  const prMergeRes = auditWorkflow(prMergeYml, 'prt.yml');
+  assert.equal(prMergeRes.ok, true);
+  assert.ok(prMergeRes.findings.some((f) => f.ruleId === 'AL003'), 'Expected AL003 on refs/pull/.../merge');
+});
