@@ -1,23 +1,27 @@
 import { auditWorkflow, computeGrade, RULES } from '../src/audit.js';
 import { toSarif } from '../src/sarif.js';
 import { MAX_INPUT_BYTES } from '../src/yaml.js';
+import { buildWellKnownX402, verifyProPayment } from '../src/billing.js';
 
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const MAX_GITHUB_FILES = 5;
+const MAX_BATCH_WORKFLOWS = 20;
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Accept',
+  'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, PAYMENT-SIGNATURE, X-PAYMENT',
+  'Access-Control-Expose-Headers': 'PAYMENT-REQUIRED, PAYMENT-RESPONSE',
 };
 
-function jsonResponse(data, status = 200) {
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
       ...CORS_HEADERS,
+      ...extraHeaders,
     },
   });
 }
@@ -144,8 +148,81 @@ async function handleGithubAudit(url) {
   });
 }
 
+async function handleProBatchAudit(request, env, url, fetchImpl = fetch) {
+  const payment = await verifyProPayment(request, env, url.origin, fetchImpl);
+  if (!payment.ok) {
+    const extraHeaders = payment.challenge
+      ? { 'PAYMENT-REQUIRED': payment.challenge.headerValue }
+      : {};
+    return jsonResponse(
+      {
+        ok: false,
+        error: payment.error,
+        ...(payment.challenge ? { x402: payment.challenge.payload } : {}),
+      },
+      payment.status || 402,
+      extraHeaders,
+    );
+  }
+
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: 'Request body must be valid JSON.' }, 400);
+  }
+
+  const items = Array.isArray(payload?.workflows) ? payload.workflows : null;
+  if (!items || items.length === 0 || items.length > MAX_BATCH_WORKFLOWS) {
+    return jsonResponse(
+      { ok: false, error: `Provide a 'workflows' array with 1..${MAX_BATCH_WORKFLOWS} items.` },
+      400,
+    );
+  }
+
+  const results = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || typeof item.yaml !== 'string') {
+      return jsonResponse({ ok: false, error: `Workflow item ${i} is missing required string field: yaml` }, 400);
+    }
+    const filename =
+      typeof item.filename === 'string' && item.filename.trim()
+        ? item.filename.trim().slice(0, 120)
+        : `workflow-${i + 1}.yml`;
+    const audit = auditWorkflow(item.yaml, filename);
+    if (payload.includeSarif && audit.ok) {
+      audit.sarif = toSarif(audit);
+    }
+    results.push(audit);
+  }
+
+  const valid = results.filter((r) => r.ok);
+  const overallScore =
+    valid.length > 0
+      ? Math.round(valid.reduce((sum, r) => sum + r.score, 0) / valid.length)
+      : 0;
+
+  const extraHeaders = payment.responseHeader
+    ? { 'PAYMENT-RESPONSE': payment.responseHeader }
+    : {};
+
+  return jsonResponse(
+    {
+      ok: true,
+      paymentRail: payment.rail,
+      workflowsCount: results.length,
+      overallScore,
+      overallGrade: computeGrade(overallScore),
+      workflows: results,
+    },
+    200,
+    extraHeaders,
+  );
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env = {}, _ctx = null, fetchImpl = fetch) {
     const url = new URL(request.url);
 
     if (request.method === 'OPTIONS') {
@@ -158,8 +235,19 @@ export default {
         service: 'actionlens',
         version: '0.1.0',
         rulesCount: RULES.length,
-        endpoints: ['GET /health', 'GET /api/rules', 'POST /api/audit', 'GET /api/github?repo=owner/name'],
+        endpoints: [
+          'GET /health',
+          'GET /.well-known/x402',
+          'GET /api/rules',
+          'POST /api/audit',
+          'GET /api/github?repo=owner/name',
+          'POST /api/v1/pro/batch-audit',
+        ],
       });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/.well-known/x402') {
+      return jsonResponse(buildWellKnownX402(url.origin, env));
     }
 
     if (request.method === 'GET' && url.pathname === '/api/rules') {
@@ -172,6 +260,10 @@ export default {
 
     if (request.method === 'GET' && url.pathname === '/api/github') {
       return handleGithubAudit(url);
+    }
+
+    if (request.method === 'POST' && url.pathname === '/api/v1/pro/batch-audit') {
+      return handleProBatchAudit(request, env, url, fetchImpl);
     }
 
     return jsonResponse({ ok: false, error: 'Not found.' }, 404);
