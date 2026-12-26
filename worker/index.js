@@ -78,9 +78,13 @@ async function handleGithubAudit(url) {
 
   let listRes;
   try {
-    listRes = await fetch(listUrl, { headers });
-  } catch {
-    return jsonResponse({ ok: false, error: 'Upstream GitHub API request failed.' }, 502);
+    listRes = await fetch(listUrl, { headers, signal: AbortSignal.timeout(8000) });
+  } catch (err) {
+    const isTimeout = err && err.name === 'TimeoutError';
+    return jsonResponse(
+      { ok: false, error: isTimeout ? 'Upstream GitHub API timed out.' : 'Upstream GitHub API request failed.' },
+      isTimeout ? 504 : 502,
+    );
   }
 
   if (listRes.status === 404) {
@@ -110,7 +114,15 @@ async function handleGithubAudit(url) {
     if (typeof file.download_url !== 'string' || !file.download_url.startsWith('https://raw.githubusercontent.com/')) {
       continue;
     }
-    const rawRes = await fetch(file.download_url, { headers: { 'User-Agent': headers['User-Agent'] } });
+    let rawRes;
+    try {
+      rawRes = await fetch(file.download_url, {
+        headers: { 'User-Agent': headers['User-Agent'] },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch {
+      continue;
+    }
     if (!rawRes.ok) continue;
     const text = await rawRes.text();
     workflows.push(auditWorkflow(text, `.github/workflows/${file.name}`));
