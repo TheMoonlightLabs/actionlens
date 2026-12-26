@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ActionLens — GitHub Actions Security &amp; Reliability Auditor</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <h1>ActionLens</h1>
+      <span class="badge-pill">SARIF 2.1.0 · Supply-Chain Auditor</span>
+    </div>
+    <div class="api-bar">
+      <label for="api-url">Worker API:</label>
+      <input id="api-url" type="url" placeholder="https://an-devon-actionlens.moonlightlabs.workers.dev/api/audit" />
+      <span id="mode-indicator" class="badge-pill" title="Uses live Worker API when set, or local preview">Ready</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="panel" aria-label="Workflow Input">
+      <div class="panel-header">
+        <h2 class="panel-title">Workflow YAML</h2>
+        <div class="toolbar">
+          <select id="preset-select" aria-label="Load sample workflow">
+            <option value="">Load sample workflow...</option>
+            <option value="unpinned">Unpinned Actions + Script Injection</option>
+            <option value="pull_request_target">Dangerous pull_request_target</option>
+            <option value="hardened">Hardened Reference Workflow</option>
+          </select>
+          <label class="pill" for="file-upload" style="cursor:pointer;">Upload .yml</label>
+          <input id="file-upload" type="file" accept=".yml,.yaml" hidden />
+          <button id="audit-btn" class="primary">Audit Workflow</button>
+        </div>
+      </div>
+      <div class="editor-wrap">
+        <div class="filename-row">
+          <label for="filename-input" style="font-size:0.82rem;color:var(--muted);">Path:</label>
+          <input id="filename-input" type="text" value=".github/workflows/ci.yml" />
+        </div>
+        <textarea id="yaml-input" spellcheck="false" placeholder="Paste your .github/workflows/*.yml here..."></textarea>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Audit Results">
+      <div class="panel-header">
+        <h2 class="panel-title">Audit Findings</h2>
+        <div class="toolbar">
+          <button id="download-sarif-btn" disabled>Download SARIF 2.1.0</button>
+        </div>
+      </div>
+      <div class="results-body" id="results-body">
+        <div class="empty-state">
+          Paste a GitHub Actions workflow or choose a sample preset, then click <strong>Audit Workflow</strong>.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
