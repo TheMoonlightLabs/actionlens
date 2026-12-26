@@ -346,7 +346,8 @@ export function runRules(doc, lines, lineMap) {
             const refVal = String(withObj.ref || '');
             if (
               refVal.includes('github.event.pull_request.head') ||
-              refVal.includes('github.head_ref')
+              refVal.includes('github.head_ref') ||
+              /refs\/pull\/[^/\n]+\/(?:head|merge)/i.test(refVal)
             ) {
               add('AL003', {
                 message: `\`pull_request_target\` workflow checks out untrusted PR head (\`${refVal}\`) in \`${stepLabel}\`.`,
@@ -365,9 +366,15 @@ export function runRules(doc, lines, lineMap) {
         const runText = step.run;
         const runLine = getLine(lineMap, `${stepPath}.run`, stepLine);
 
-        // AL002: Untrusted ${{ ... }} expression interpolation
-        const exprMatches = runText.match(/\$\{\{[^}]{1,200}\}\}/g) || [];
-        for (const expr of exprMatches) {
+        // AL002: Untrusted ${{ ... }} expression interpolation (linear scan, handles >200-char & format())
+        let scanPos = 0;
+        while (scanPos < runText.length) {
+          const open = runText.indexOf('${{', scanPos);
+          if (open === -1) break;
+          const close = runText.indexOf('}}', open + 3);
+          if (close === -1) break;
+          const expr = runText.slice(open, close + 2);
+          scanPos = close + 2;
           const hit = UNTRUSTED_EXPRESSIONS.find((u) => expr.includes(u));
           if (hit) {
             add('AL002', {
@@ -375,7 +382,7 @@ export function runRules(doc, lines, lineMap) {
               line: runLine,
               job: jobId,
               step: stepLabel,
-              fix: `Pass \`${expr}\` via step \`env:\` and reference it as a double-quoted shell variable.`,
+              fix: `Pass \`${expr.slice(0, 80)}\` via step \`env:\` and reference it as a double-quoted shell variable.`,
             });
             break;
           }
